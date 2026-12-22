@@ -15,7 +15,7 @@
         <p class="text-success">Exists</p>
         <div class="form-group">
             <label>Callback URL for Telegram integration</label>
-            <input readonly type="text" class="form-control form-control-sm" value="https://<?php echo $_SERVER['HTTP_HOST']?><?php echo erLhcoreClassDesign::baseurl('webhooks/incoming')?>/<?php echo htmlspecialchars($incomingWebhook->identifier)?>">
+            <input readonly type="text" class="form-control form-control-sm" value="https://<?php echo htmlspecialchars($_SERVER['HTTP_HOST'])?><?php echo erLhcoreClassDesign::baseurl('webhooks/incoming')?>/<?php echo htmlspecialchars($incomingWebhook->identifier)?>">
         </div>
     <?php else : ?>
         <p class="text-danger">Missing</p>
