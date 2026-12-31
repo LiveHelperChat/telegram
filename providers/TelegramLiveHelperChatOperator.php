@@ -5,6 +5,8 @@ namespace LiveHelperChatExtension\lhctelegram\providers;
 #[\AllowDynamicProperties]
 class TelegramLiveHelperChatOperator {
 
+    private static $deferredTriggerChats = array();
+
     // Chat text, nick and bot name are stored raw. They go to Telegram with parse_mode HTML,
     // so <, > and & must be escaped or Telegram rejects the message ("can't parse entities").
     public static function escapeHtml($text)
@@ -766,21 +768,83 @@ class TelegramLiveHelperChatOperator {
             return;
         }
 
-        if (is_object($params['chat']->incoming_chat) && $params['chat']->incoming_chat->incoming->scope == 'telegram') {
-            $telegramBot = \erLhcoreClassModelTelegramBot::fetch((int)$_GET['telegram_bot_id']);
+        $chat = $params['chat'];
+        $chatId = isset($chat->id) ? (int)$chat->id : 0;
+        $lastMsgId = isset($params['last_msg_id']) ? (int)$params['last_msg_id'] : 0;
+        $skipAutoResponder = isset($params['msg']->meta_msg_array['content']['auto_responder']);
+
+        $removeMarkup = null;
+        if (is_object($chat->incoming_chat)
+            && $chat->incoming_chat->incoming->scope == 'telegram'
+            && isset($_GET['telegram_bot_id'], $params['msg']->meta_msg_array['iwh_msg_id'])) {
+            $removeMarkup = array(
+                'bot_id' => (int)$_GET['telegram_bot_id'],
+                'chat_id' => $chat->incoming_chat->chat_external_id,
+                'message_id' => $params['msg']->meta_msg_array['iwh_msg_id'],
+            );
+        }
+
+        $module = class_exists('\\erLhcoreClassModule') ? \erLhcoreClassModule::getModuleName() : '';
+        $view = class_exists('\\erLhcoreClassModule') ? \erLhcoreClassModule::getCurrentView() : '';
+        $deferrable = $chatId > 0 && (($module === 'genericbot' && $view === 'buttonclicked') || ($module === 'webhooks' && $view === 'incoming'));
+
+        if ($deferrable) {
+            if (!isset(self::$deferredTriggerChats[$chatId])) {
+                // Run Telegram API calls after genericbot/buttonclicked flushes its HTTP
+                // response and after webhooks/incoming dispatches the visitor's reply.
+                self::$deferredTriggerChats[$chatId] = array(
+                    'last_msg_id' => $lastMsgId,
+                    'skip_auto_responder' => $skipAutoResponder,
+                    'remove_markup' => $removeMarkup,
+                );
+                $directory = getcwd();
+                register_shutdown_function(static function () use ($chatId, $directory) {
+                    try {
+                        if ($directory !== false) {
+                            chdir($directory);
+                        }
+                        $entry = self::$deferredTriggerChats[$chatId];
+                        $freshChat = \erLhcoreClassModelChat::fetch($chatId, false);
+                        if ($freshChat instanceof \erLhcoreClassModelChat) {
+                            self::forwardTriggerClicked($freshChat, $entry['last_msg_id'], $entry['skip_auto_responder'], $entry['remove_markup']);
+                        }
+                    } catch (\Throwable $e) {
+                        error_log('Telegram triggerClicked forwarding failed for chat ' . $chatId . ' (' . get_class($e) . ')');
+                    }
+                });
+            } else {
+                // Keep the earliest message cursor if multiple triggers fire in one request.
+                if ($lastMsgId < self::$deferredTriggerChats[$chatId]['last_msg_id']) {
+                    self::$deferredTriggerChats[$chatId]['last_msg_id'] = $lastMsgId;
+                }
+                if (!$skipAutoResponder) {
+                    self::$deferredTriggerChats[$chatId]['skip_auto_responder'] = false;
+                }
+                if ($removeMarkup !== null) {
+                    self::$deferredTriggerChats[$chatId]['remove_markup'] = $removeMarkup;
+                }
+            }
+            return;
+        }
+
+        self::forwardTriggerClicked($chat, $lastMsgId, $skipAutoResponder, $removeMarkup);
+    }
+
+    private static function forwardTriggerClicked($chat, $lastMsgId, $skipAutoResponder, $removeMarkup)
+    {
+        if (is_array($removeMarkup)) {
+            $telegramBot = \erLhcoreClassModelTelegramBot::fetch((int)$removeMarkup['bot_id']);
             if (is_object($telegramBot)) {
                 $telegram = new \Longman\TelegramBot\Telegram($telegramBot->bot_api, $telegramBot->bot_username);
                 \Longman\TelegramBot\Request::send('editMessageReplyMarkup',[
-                    'chat_id' => $params['chat']->incoming_chat->chat_external_id,
-                    'message_id' => $params['msg']->meta_msg_array['iwh_msg_id'],
+                    'chat_id' => $removeMarkup['chat_id'],
+                    'message_id' => $removeMarkup['message_id'],
                     'reply_markup' => null
                 ]);
             }
         }
 
-        $chat = $params['chat'];
-
-        foreach (\erLhcoreClassModelTelegramChat::getList(['filter' => ['chat_id_internal' => ($params['chat']->online_user_id > 0 ? ($params['chat']->online_user_id * -1) : $params['chat']->id), 'type' => 1]]) as $tchat) {
+        foreach (\erLhcoreClassModelTelegramChat::getList(['filter' => ['chat_id_internal' => ($chat->online_user_id > 0 ? ($chat->online_user_id * -1) : $chat->id), 'type' => 1]]) as $tchat) {
 
             $telegram = new \Longman\TelegramBot\Telegram($tchat->bot->bot_api, $tchat->bot->bot_username);
 
@@ -789,13 +853,13 @@ class TelegramLiveHelperChatOperator {
             }
 
             // remove following if you want enable autoresponder messages for operators chat
-            if (isset($params['msg']->meta_msg_array['content']['auto_responder'])) {
+            if ($skipAutoResponder) {
                 continue;
             }
             // end here
 
             // Send bot responses if any
-            $botMessages = \erLhcoreClassModelmsg::getList(array('filterin' => ['user_id' => [0, -2]], 'filter' => array('chat_id' => $chat->id), 'filtergt' => array('id' => $params['last_msg_id'])));
+            $botMessages = \erLhcoreClassModelmsg::getList(array('filterin' => ['user_id' => [0, -2]], 'filter' => array('chat_id' => $chat->id), 'filtergt' => array('id' => $lastMsgId)));
             foreach ($botMessages as $botMessage) {
 
                 if ($botMessage->id <= $tchat->last_msg_id) {
